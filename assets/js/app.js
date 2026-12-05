@@ -25,6 +25,7 @@
   let persistTimer = null;
   let undoSnapshot = null;
   const openColumnEditors = new Set();
+  let pendingFocus = null; // Feld, das nach dem nächsten Neuaufbau des Editors den Fokus bekommt
 
   function formatDateDE(dateObj) {
     const d = String(dateObj.getDate()).padStart(2, "0");
@@ -220,30 +221,42 @@
     renderA4Preview();
   }
 
-  function isValidRow(row) {
-    return (
-      row &&
-      typeof row === "object" &&
-      typeof row.target === "string" &&
-      typeof row.tasks === "string" &&
-      typeof row.warning === "string" &&
-      typeof row.done === "boolean"
-    );
+  function asText(v) {
+    if (typeof v === "string") return v;
+    if (typeof v === "number") return String(v);
+    return "";
   }
 
-  function isValidSection(sec) {
-    return (
-      sec &&
-      typeof sec === "object" &&
-      typeof sec.id === "string" &&
-      typeof sec.title === "string" &&
-      typeof sec.col1Header === "string" &&
-      typeof sec.col2Header === "string" &&
-      typeof sec.col3Header === "string" &&
-      Array.isArray(sec.rows) &&
-      sec.rows.length > 0 &&
-      sec.rows.every(isValidRow)
-    );
+  // Abschnitte aus Speicher/Import aufräumen: fehlende Felder ergänzen statt alles zu verwerfen.
+  // Gibt null zurück, wenn die Struktur gar nicht passt.
+  function sanitizeSections(raw) {
+    if (!Array.isArray(raw) || raw.length === 0) return null;
+    const ids = new Set();
+    const out = [];
+    for (const sec of raw) {
+      if (!sec || typeof sec !== "object" || !Array.isArray(sec.rows)) return null;
+      const rows = sec.rows
+        .filter((r) => r && typeof r === "object")
+        .map((r) => ({
+          target: asText(r.target),
+          tasks: asText(r.tasks),
+          warning: asText(r.warning),
+          done: r.done === true,
+        }));
+      if (rows.length === 0) rows.push(blankRow());
+      let id = asText(sec.id) || "sec-" + (out.length + 1);
+      while (ids.has(id)) id += "x";
+      ids.add(id);
+      out.push({
+        id,
+        title: asText(sec.title),
+        col1Header: asText(sec.col1Header) || "Station",
+        col2Header: asText(sec.col2Header) || "Auszuführende Arbeiten",
+        col3Header: asText(sec.col3Header) || "Erledigt",
+        rows,
+      });
+    }
+    return out;
   }
 
   function normalizeState(raw) {
@@ -271,9 +284,7 @@
         checkSize: Number(raw.style && raw.style.checkSize) || base.style.checkSize,
         secGap: Number(raw.style && raw.style.secGap) || base.style.secGap,
       },
-      sections: Array.isArray(raw.sections) && raw.sections.every(isValidSection)
-        ? raw.sections
-        : base.sections,
+      sections: sanitizeSections(raw.sections) || base.sections,
     };
     return merged;
   }
@@ -370,14 +381,19 @@
     reader.onerror = () => showToast("Datei konnte nicht gelesen werden.", "error");
     reader.onload = () => {
       try {
-        const parsed = JSON.parse(reader.result);
-        if (!parsed || typeof parsed !== "object") throw new Error("Kein Objekt");
+        let parsed;
+        try {
+          parsed = JSON.parse(reader.result);
+        } catch (_) {
+          throw new Error("Das ist keine gültige Sicherungsdatei.");
+        }
+        if (!parsed || typeof parsed !== "object") throw new Error("Das ist keine gültige Sicherungsdatei.");
         const data = parsed.data || parsed;
         if (parsed.version != null && parsed.version !== STORAGE_VERSION) {
-          throw new Error("Unbekannte Export-Version (" + parsed.version + ")");
+          throw new Error("Die Datei stammt aus einer anderen Version (" + parsed.version + ").");
         }
-        if (!Array.isArray(data.sections) || !data.sections.every(isValidSection)) {
-          throw new Error("Abschnitte/Zeilen ungültig");
+        if (!sanitizeSections(data.sections)) {
+          throw new Error("Die Datei enthält keine Wartungsliste.");
         }
         const normalized = normalizeState(data);
         if (!normalized) throw new Error("Datenstruktur ungültig");
@@ -385,9 +401,9 @@
         appState = normalized;
         refreshAll();
         persistState();
-        offerUndo("Import erfolgreich.");
+        offerUndo("Datei geladen.");
       } catch (e) {
-        showToast("Import fehlgeschlagen: " + (e.message || "ungültiges JSON"), "error");
+        showToast("Import fehlgeschlagen: " + (e.message || "ungültige Datei"), "error");
       }
     };
     reader.readAsText(file);
@@ -410,6 +426,11 @@
     window.addEventListener("resize", handleViewportScaling);
     setupTabKeyboard();
     setupLogoInput();
+
+    const scroller = document.getElementById("editor-scroll");
+    if (scroller) scroller.addEventListener("keydown", onEditorKeydown);
+    const dateInput = document.getElementById("inp-datum");
+    if (dateInput) dateInput.addEventListener("change", applyDateFormat);
 
     // Logo lädt asynchron – danach Seitenpassung neu prüfen
     const outLogo = document.getElementById("out-logo");
@@ -523,8 +544,42 @@
     schedulePersist();
   }
 
+  function blankRow() {
+    return { target: "", tasks: "", warning: "", done: false };
+  }
+
+  // Fokus (und Cursor) merken, damit ein Neuaufbau des Editors die Tastatur nicht "verliert"
+  function captureFocus(container) {
+    const el = document.activeElement;
+    if (!el || !el.id || !container.contains(el)) return null;
+    const info = { id: el.id };
+    if (typeof el.selectionStart === "number") {
+      info.start = el.selectionStart;
+      info.end = el.selectionEnd;
+    }
+    return info;
+  }
+
+  function restoreFocus(info) {
+    if (!info) return;
+    const el = document.getElementById(info.id);
+    if (!el || el.disabled || el.offsetParent === null) return;
+    el.focus({ preventScroll: true });
+    if (typeof el.setSelectionRange === "function" && el.type !== "checkbox") {
+      const len = el.value.length;
+      if (info.select === "all") el.select();
+      else if (info.select === "end" || info.start == null) el.setSelectionRange(len, len);
+      else el.setSelectionRange(Math.min(info.start, len), Math.min(info.end, len));
+    }
+    if (info.scroll) el.scrollIntoView({ block: "nearest" });
+  }
+
   function renderLeftEditor() {
     const container = document.getElementById("sections-editor-container");
+    const scroller = document.getElementById("editor-scroll");
+    const keepScroll = scroller ? scroller.scrollTop : 0;
+    const focusInfo = pendingFocus || captureFocus(container);
+    pendingFocus = null;
     container.innerHTML = "";
     const secCount = appState.sections.length;
 
@@ -534,43 +589,42 @@
       secCard.setAttribute("role", "group");
       secCard.setAttribute("aria-label", sec.title || "Abschnitt");
       const colsOpen = openColumnEditors.has(sec.id);
+      const col1 = escapeHtml(sec.col1Header || "Station");
+      const col2 = escapeHtml(sec.col2Header || "Arbeiten");
 
       let rowsHtml = "";
       sec.rows.forEach((row, rIdx) => {
         const hasWarning = row.warning && row.warning.trim().length > 0;
+        const k = `${sIdx}-${rIdx}`;
+        const a = `${sIdx}, ${rIdx}`;
         rowsHtml += `
-            <div class="row-card space-y-2 ${row.done ? "is-done" : ""}">
-              <div class="flex items-center gap-1.5">
-                <span class="row-num" aria-hidden="true">${rIdx + 1}</span>
-                <button type="button" onclick="toggleRowDone(${sIdx}, ${rIdx})" class="done-btn" title="Als erledigt / offen markieren" aria-pressed="${row.done ? "true" : "false"}" aria-label="Erledigt umschalten">
-                  <i class="fa-solid fa-check text-[11px]" aria-hidden="true"></i>
-                </button>
-                <label class="sr-only" for="row-target-${sIdx}-${rIdx}">${escapeHtml(sec.col1Header)}</label>
-                <input id="row-target-${sIdx}-${rIdx}" type="text" value="${escapeHtml(row.target)}" oninput="updateRowField(${sIdx}, ${rIdx}, 'target', this.value)" placeholder="${escapeHtml(sec.col1Header || "Station")} (leer = Blanko)" class="field field-sm font-semibold" aria-label="${escapeHtml(sec.col1Header)}">
-                <div class="flex items-center shrink-0">
-                  <button type="button" onclick="toggleWarningField(${sIdx}, ${rIdx})" class="mini-btn ${hasWarning ? "is-warn-on" : ""}" title="Roten Warnhinweis ein-/ausblenden" aria-label="Warnhinweis umschalten" aria-pressed="${hasWarning ? "true" : "false"}">
+            <div class="row-card ${row.done ? "is-done" : ""}" data-s="${sIdx}" data-r="${rIdx}">
+              <span class="row-num" aria-hidden="true">${rIdx + 1}</span>
+              <div class="row-top">
+                <input id="row-target-${k}" type="text" value="${escapeHtml(row.target)}" oninput="updateRowField(${a}, 'target', this.value)" placeholder="${col1}" class="field row-target" aria-label="${col1}, Zeile ${rIdx + 1}" autocomplete="off" enterkeyhint="next">
+                <div class="row-tools">
+                  <label class="done-check" title="Kästchen im Ausdruck schon abhaken">
+                    <input type="checkbox" id="row-done-${k}" tabindex="-1" ${row.done ? "checked" : ""} onchange="toggleRowDone(${a})"> <span>erledigt</span>
+                  </label>
+                  <button type="button" id="row-warnbtn-${k}" tabindex="-1" onclick="toggleWarningField(${a})" class="mini-btn ${hasWarning ? "is-warn-on" : ""}" title="Roter Warnhinweis an/aus (Alt+W)" aria-label="Warnhinweis an/aus" aria-pressed="${hasWarning ? "true" : "false"}">
                     <i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i>
                   </button>
-                  <button type="button" onclick="moveRow(${sIdx}, ${rIdx}, -1)" ${rIdx === 0 ? "disabled" : ""} class="mini-btn" title="Nach oben" aria-label="Zeile nach oben">
-                    <i class="fa-solid fa-chevron-up text-[10px]" aria-hidden="true"></i>
+                  <button type="button" id="row-up-${k}" tabindex="-1" onclick="moveRow(${a}, -1)" ${rIdx === 0 ? "disabled" : ""} class="mini-btn" title="Nach oben (Alt+↑)" aria-label="Zeile nach oben">
+                    <i class="fa-solid fa-arrow-up" aria-hidden="true"></i>
                   </button>
-                  <button type="button" onclick="moveRow(${sIdx}, ${rIdx}, 1)" ${rIdx === sec.rows.length - 1 ? "disabled" : ""} class="mini-btn" title="Nach unten" aria-label="Zeile nach unten">
-                    <i class="fa-solid fa-chevron-down text-[10px]" aria-hidden="true"></i>
+                  <button type="button" id="row-down-${k}" tabindex="-1" onclick="moveRow(${a}, 1)" ${rIdx === sec.rows.length - 1 ? "disabled" : ""} class="mini-btn" title="Nach unten (Alt+↓)" aria-label="Zeile nach unten">
+                    <i class="fa-solid fa-arrow-down" aria-hidden="true"></i>
                   </button>
-                  <button type="button" onclick="deleteRow(${sIdx}, ${rIdx})" class="mini-btn is-danger" title="Zeile löschen" aria-label="Zeile löschen">
-                    <i class="fa-solid fa-trash-can text-[11px]" aria-hidden="true"></i>
+                  <button type="button" id="row-del-${k}" tabindex="-1" onclick="deleteRow(${a})" class="mini-btn is-danger" title="Zeile löschen (Alt+Entf)" aria-label="Zeile löschen">
+                    <i class="fa-solid fa-trash-can" aria-hidden="true"></i>
                   </button>
                 </div>
               </div>
-              <div class="pl-[1.475rem]">
-                <label class="sr-only" for="row-tasks-${sIdx}-${rIdx}">${escapeHtml(sec.col2Header || "Auszuführende Arbeiten")}</label>
-                <textarea id="row-tasks-${sIdx}-${rIdx}" rows="2" oninput="updateRowField(${sIdx}, ${rIdx}, 'tasks', this.value); autosizeTextarea(this)" placeholder="Eine Aufgabe pro Zeile – wird automatisch zur Aufzählung. **fett** möglich. Leer = Blanko" class="field field-sm leading-snug text-slate-200">${escapeHtml(row.tasks)}</textarea>
-                <div id="warn-wrap-${sIdx}-${rIdx}" class="${hasWarning ? "" : "hidden"} pt-2" ${hasWarning ? "" : "hidden"}>
-                  <div class="flex items-center gap-2 bg-red-950/40 border border-red-500/40 rounded-lg px-2.5 py-1.5">
-                    <i class="fa-solid fa-circle-exclamation text-red-400 text-xs" aria-hidden="true"></i>
-                    <label class="sr-only" for="row-warn-${sIdx}-${rIdx}">Warnhinweis</label>
-                    <input id="row-warn-${sIdx}-${rIdx}" type="text" value="${escapeHtml(row.warning)}" oninput="updateRowField(${sIdx}, ${rIdx}, 'warning', this.value)" placeholder="z.B. Wichtig: Auch die Schubladen abstauben!" class="w-full bg-transparent text-xs text-red-200 placeholder-red-400/50 focus:outline-none font-semibold" aria-label="Warnhinweis">
-                  </div>
+              <div class="row-body">
+                <textarea id="row-tasks-${k}" rows="1" oninput="updateRowField(${a}, 'tasks', this.value); autosizeTextarea(this)" placeholder="${col2} – eine Aufgabe pro Zeile" class="field" aria-label="${col2}, Zeile ${rIdx + 1}" enterkeyhint="enter">${escapeHtml(row.tasks)}</textarea>
+                <div id="warn-wrap-${k}" class="warn-wrap" ${hasWarning ? "" : "hidden"}>
+                  <i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i>
+                  <input id="row-warn-${k}" type="text" value="${escapeHtml(row.warning)}" oninput="updateRowField(${a}, 'warning', this.value)" placeholder="Warnhinweis, z. B. Wichtig: Schubladen abstauben!" class="field" aria-label="Warnhinweis, Zeile ${rIdx + 1}" autocomplete="off" enterkeyhint="next">
                 </div>
               </div>
             </div>
@@ -579,38 +633,37 @@
 
       secCard.innerHTML = `
           <div class="sec-card-head">
-            <label class="sr-only" for="sec-title-${sIdx}">Abschnittstitel</label>
-            <input id="sec-title-${sIdx}" type="text" value="${escapeHtml(sec.title)}" oninput="updateSectionField(${sIdx}, 'title', this.value)" placeholder="Abschnittstitel" class="field field-title flex-1" aria-label="Abschnittstitel">
-            <button type="button" onclick="toggleColumnEditor(${sIdx})" class="mini-btn ${colsOpen ? "is-on" : ""}" title="Spaltenüberschriften bearbeiten" aria-label="Spaltenüberschriften bearbeiten" aria-expanded="${colsOpen ? "true" : "false"}">
+            <input id="sec-title-${sIdx}" type="text" value="${escapeHtml(sec.title)}" oninput="updateSectionField(${sIdx}, 'title', this.value)" placeholder="Abschnittstitel" class="field field-title" aria-label="Abschnittstitel" autocomplete="off" enterkeyhint="next">
+            <button type="button" id="sec-cols-${sIdx}" onclick="toggleColumnEditor(${sIdx})" class="mini-btn ${colsOpen ? "is-on" : ""}" title="Spaltenüberschriften ändern" aria-label="Spaltenüberschriften ändern" aria-expanded="${colsOpen ? "true" : "false"}">
               <i class="fa-solid fa-table-columns" aria-hidden="true"></i>
             </button>
-            <button type="button" onclick="moveSection(${sIdx}, -1)" ${sIdx === 0 ? "disabled" : ""} class="mini-btn" title="Abschnitt nach oben" aria-label="Abschnitt nach oben">
-              <i class="fa-solid fa-arrow-up text-[10px]" aria-hidden="true"></i>
+            <button type="button" id="sec-up-${sIdx}" onclick="moveSection(${sIdx}, -1)" ${sIdx === 0 ? "disabled" : ""} class="mini-btn" title="Abschnitt nach oben" aria-label="Abschnitt nach oben">
+              <i class="fa-solid fa-arrow-up" aria-hidden="true"></i>
             </button>
-            <button type="button" onclick="moveSection(${sIdx}, 1)" ${sIdx === secCount - 1 ? "disabled" : ""} class="mini-btn" title="Abschnitt nach unten" aria-label="Abschnitt nach unten">
-              <i class="fa-solid fa-arrow-down text-[10px]" aria-hidden="true"></i>
+            <button type="button" id="sec-down-${sIdx}" onclick="moveSection(${sIdx}, 1)" ${sIdx === secCount - 1 ? "disabled" : ""} class="mini-btn" title="Abschnitt nach unten" aria-label="Abschnitt nach unten">
+              <i class="fa-solid fa-arrow-down" aria-hidden="true"></i>
             </button>
-            <button type="button" onclick="deleteSection(${sIdx})" ${secCount <= 1 ? "disabled" : ""} class="mini-btn is-danger" title="Abschnitt löschen" aria-label="Abschnitt löschen">
-              <i class="fa-solid fa-trash-can text-[11px]" aria-hidden="true"></i>
+            <button type="button" id="sec-del-${sIdx}" onclick="deleteSection(${sIdx})" ${secCount <= 1 ? "disabled" : ""} class="mini-btn is-danger" title="Abschnitt löschen" aria-label="Abschnitt löschen">
+              <i class="fa-solid fa-trash-can" aria-hidden="true"></i>
             </button>
           </div>
-          <div class="${colsOpen ? "" : "hidden"} px-3 pt-3 grid grid-cols-[1fr_1.6fr_0.9fr] gap-2" ${colsOpen ? "" : "hidden"}>
+          <div class="sec-cols" ${colsOpen ? "" : "hidden"}>
             <div>
               <label for="sec-col1-${sIdx}" class="field-label">Spalte 1</label>
-              <input id="sec-col1-${sIdx}" type="text" value="${escapeHtml(sec.col1Header)}" oninput="updateSectionField(${sIdx}, 'col1Header', this.value)" class="field field-sm">
+              <input id="sec-col1-${sIdx}" type="text" value="${escapeHtml(sec.col1Header)}" oninput="updateSectionField(${sIdx}, 'col1Header', this.value)" class="field" autocomplete="off" enterkeyhint="next">
             </div>
             <div>
               <label for="sec-col2-${sIdx}" class="field-label">Spalte 2</label>
-              <input id="sec-col2-${sIdx}" type="text" value="${escapeHtml(sec.col2Header)}" oninput="updateSectionField(${sIdx}, 'col2Header', this.value)" class="field field-sm">
+              <input id="sec-col2-${sIdx}" type="text" value="${escapeHtml(sec.col2Header)}" oninput="updateSectionField(${sIdx}, 'col2Header', this.value)" class="field" autocomplete="off" enterkeyhint="next">
             </div>
             <div>
               <label for="sec-col3-${sIdx}" class="field-label">Spalte 3</label>
-              <input id="sec-col3-${sIdx}" type="text" value="${escapeHtml(sec.col3Header)}" oninput="updateSectionField(${sIdx}, 'col3Header', this.value)" class="field field-sm">
+              <input id="sec-col3-${sIdx}" type="text" value="${escapeHtml(sec.col3Header)}" oninput="updateSectionField(${sIdx}, 'col3Header', this.value)" class="field" autocomplete="off" enterkeyhint="next">
             </div>
           </div>
-          <div class="p-3 space-y-2">
+          <div class="sec-rows">
             ${rowsHtml}
-            <button type="button" onclick="addRow(${sIdx})" class="chip-btn w-full justify-center" aria-label="Zeile zu ${escapeHtml(sec.title || "Abschnitt")} hinzufügen">
+            <button type="button" id="sec-add-${sIdx}" onclick="addRow(${sIdx})" class="add-row-btn" aria-label="Zeile zu ${escapeHtml(sec.title || "Abschnitt")} hinzufügen">
               <i class="fa-solid fa-plus" aria-hidden="true"></i> Zeile hinzufügen
             </button>
           </div>
@@ -621,6 +674,157 @@
 
     updateToggleAllButtonLabel();
     autosizeTextareas();
+    if (scroller) scroller.scrollTop = keepScroll;
+    restoreFocus(focusInfo);
+  }
+
+  /* ---------- Tastatur ---------- */
+
+  // Alle sichtbaren Textfelder des Editors in Lesereihenfolge
+  function navFields() {
+    return Array.from(
+      document.querySelectorAll('#editor-scroll input[type="text"], #editor-scroll textarea')
+    ).filter((el) => el.offsetParent !== null && !el.disabled);
+  }
+
+  function focusField(el) {
+    if (!el) return;
+    el.focus({ preventScroll: true });
+    if (el.tagName === "TEXTAREA") el.setSelectionRange(el.value.length, el.value.length);
+    else el.select();
+    el.scrollIntoView({ block: "nearest" });
+  }
+
+  function rowOf(el) {
+    const card = el.closest(".row-card");
+    if (!card) return null;
+    return { card, s: Number(card.dataset.s), r: Number(card.dataset.r) };
+  }
+
+  // Zum nächsten/vorigen Feld. Am Ende eines Abschnitts entsteht automatisch eine neue Zeile.
+  function goToField(el, dir) {
+    const fields = navFields();
+    const i = fields.indexOf(el);
+    const next = fields[i + dir];
+    const ctx = rowOf(el);
+    if (dir > 0 && ctx && !(next && ctx.card.contains(next))) {
+      const sec = appState.sections[ctx.s];
+      const row = sec.rows[ctx.r];
+      const isLastRow = ctx.r === sec.rows.length - 1;
+      if (isLastRow && (row.target.trim() || row.tasks.trim())) {
+        addRow(ctx.s);
+        return;
+      }
+    }
+    if (next) focusField(next);
+  }
+
+  // **fett** um die Markierung setzen oder wieder entfernen
+  function toggleBold(el) {
+    const v = el.value;
+    let a = el.selectionStart;
+    let b = el.selectionEnd;
+    const sel = v.slice(a, b);
+    if (a === b) {
+      el.setRangeText("****", a, b, "end");
+      el.setSelectionRange(a + 2, a + 2);
+    } else if (sel.length >= 4 && sel.startsWith("**") && sel.endsWith("**")) {
+      el.setRangeText(sel.slice(2, -2), a, b, "select");
+    } else if (v.slice(a - 2, a) === "**" && v.slice(b, b + 2) === "**") {
+      el.setRangeText(sel, a - 2, b + 2, "select");
+    } else {
+      el.setRangeText("**" + sel + "**", a, b, "end");
+      el.setSelectionRange(a + 2, b + 2);
+    }
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+
+  function onEditorKeydown(ev) {
+    const el = ev.target;
+    if (!el || ev.isComposing) return;
+    const isInput = el.tagName === "INPUT" && el.type === "text";
+    const isArea = el.tagName === "TEXTAREA";
+    if (!isInput && !isArea) return;
+    const mod = ev.ctrlKey || ev.metaKey;
+    const ctx = rowOf(el);
+
+    if (ctx && ev.altKey && !mod) {
+      if (ev.key === "ArrowUp" || ev.key === "ArrowDown") {
+        ev.preventDefault();
+        moveRow(ctx.s, ctx.r, ev.key === "ArrowUp" ? -1 : 1);
+        return;
+      }
+      if (ev.key === "Delete") {
+        ev.preventDefault();
+        deleteRow(ctx.s, ctx.r);
+        return;
+      }
+      if (ev.key === "w" || ev.key === "W") {
+        ev.preventDefault();
+        toggleWarningField(ctx.s, ctx.r);
+        return;
+      }
+    }
+
+    if (isArea && mod && !ev.altKey && (ev.key === "b" || ev.key === "B")) {
+      ev.preventDefault();
+      toggleBold(el);
+      return;
+    }
+
+    if (ev.key !== "Enter" || ev.altKey) return;
+
+    if (isArea && !mod) {
+      if (ev.shiftKey) return; // Umschalt+Enter: immer neue Zeile
+      const v = el.value;
+      const atEnd = el.selectionStart === v.length && el.selectionEnd === v.length;
+      const onEmptyLine = v === "" || v.endsWith("\n");
+      if (!(atEnd && onEmptyLine)) return; // normale neue Aufgabe
+      if (v.endsWith("\n")) {
+        el.value = v.replace(/\n+$/, "");
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    }
+
+    ev.preventDefault();
+    if (el.id === "inp-datum") applyDateFormat();
+    goToField(el, ev.shiftKey && isInput ? -1 : 1);
+  }
+
+  /* ---------- Datum ---------- */
+
+  // "5.12.26", "05/12/2026", "051226", "2026-12-05", "5.12." -> "05.12.2026".
+  // Alles andere (z. B. "KW 49") bleibt unverändert stehen.
+  function normalizeDateText(text) {
+    const s = String(text || "").trim();
+    if (!s) return "";
+    if (/^heute$/i.test(s)) return formatDateDE(new Date());
+    let d, m, y, mt;
+    if ((mt = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/))) {
+      [, y, m, d] = mt;
+    } else if ((mt = s.match(/^(\d{1,2})[.,\/\- ](\d{1,2})(?:[.,\/\- ](\d{4}|\d{2}))?\.?$/))) {
+      [, d, m, y] = mt;
+    } else if ((mt = s.match(/^(\d{2})(\d{2})(\d{4}|\d{2})?$/))) {
+      [, d, m, y] = mt;
+    } else {
+      return text;
+    }
+    d = Number(d);
+    m = Number(m);
+    y = y == null ? new Date().getFullYear() : Number(y);
+    if (y < 100) y += 2000;
+    const date = new Date(y, m - 1, d);
+    if (date.getFullYear() !== y || date.getMonth() !== m - 1 || date.getDate() !== d) return text;
+    return formatDateDE(date);
+  }
+
+  function applyDateFormat() {
+    const inp = document.getElementById("inp-datum");
+    if (!inp) return;
+    const fixed = normalizeDateText(inp.value);
+    if (fixed === inp.value) return;
+    inp.value = fixed;
+    updateMetaFromInputs();
   }
 
   function autosizeTextarea(el) {
@@ -657,16 +861,16 @@
       col1Header: "Station",
       col2Header: "Auszuführende Arbeiten",
       col3Header: "Erledigt",
-      rows: [{ target: "", tasks: "", warning: "", done: false }],
+      rows: [blankRow()],
     });
     renderLeftEditor();
     renderA4Preview();
     schedulePersist();
     const input = document.getElementById("sec-title-" + (appState.sections.length - 1));
     if (input) {
-      input.scrollIntoView({ behavior: "smooth", block: "center" });
       input.focus({ preventScroll: true });
       input.select();
+      input.scrollIntoView({ block: "center" });
     }
   }
 
@@ -686,7 +890,14 @@
     const newIdx = sIdx + dir;
     if (newIdx < 0 || newIdx >= secs.length) return;
     [secs[sIdx], secs[newIdx]] = [secs[newIdx], secs[sIdx]];
+    const active = document.activeElement;
+    const m = active && active.id ? active.id.match(/^sec-(up|down)-(\d+)$/) : null;
+    if (m && Number(m[2]) === sIdx) pendingFocus = { id: `sec-${m[1]}-${newIdx}`, scroll: true };
     renderLeftEditor();
+    if (m && document.activeElement === document.body) {
+      const title = document.getElementById("sec-title-" + newIdx);
+      if (title) title.focus({ preventScroll: true });
+    }
     renderA4Preview();
     schedulePersist();
   }
@@ -976,33 +1187,33 @@
     schedulePersist();
   }
 
+  // Liegt der Fokus in dieser Zeile? Dann wandert er mit (z. B. beim Verschieben).
+  function focusKindInRow(sIdx, rIdx) {
+    const el = document.activeElement;
+    const m = el && el.id ? el.id.match(/^row-([a-z]+)-(\d+)-(\d+)$/) : null;
+    if (!m || Number(m[2]) !== sIdx || Number(m[3]) !== rIdx) return null;
+    return m[1];
+  }
+
   function toggleWarningField(sIdx, rIdx) {
-    const wrap = document.getElementById(`warn-wrap-${sIdx}-${rIdx}`);
     const row = appState.sections[sIdx].rows[rIdx];
-    if (wrap.classList.contains("hidden")) {
-      wrap.classList.remove("hidden");
-      wrap.removeAttribute("hidden");
-      if (!row.warning) {
-        row.warning = "Wichtig: ";
-        renderLeftEditor();
-        renderA4Preview();
-        schedulePersist();
-      }
-    } else {
+    const isOn = row.warning.trim().length > 0;
+    if (isOn) {
       row.warning = "";
-      renderLeftEditor();
-      renderA4Preview();
-      schedulePersist();
+      pendingFocus = { id: `row-tasks-${sIdx}-${rIdx}`, select: "end" };
+    } else {
+      row.warning = "Wichtig: ";
+      pendingFocus = { id: `row-warn-${sIdx}-${rIdx}`, select: "end", scroll: true };
     }
+    renderLeftEditor();
+    renderA4Preview();
+    schedulePersist();
   }
 
   function addRow(sIdx) {
-    appState.sections[sIdx].rows.push({
-      target: "",
-      tasks: "",
-      warning: "",
-      done: false,
-    });
+    const rows = appState.sections[sIdx].rows;
+    rows.push(blankRow());
+    pendingFocus = { id: `row-target-${sIdx}-${rows.length - 1}`, scroll: true };
     renderLeftEditor();
     renderA4Preview();
     schedulePersist();
@@ -1010,16 +1221,10 @@
 
   function deleteRow(sIdx, rIdx) {
     rememberForUndo();
-    if (appState.sections[sIdx].rows.length <= 1) {
-      appState.sections[sIdx].rows[0] = {
-        target: "",
-        tasks: "",
-        warning: "",
-        done: false,
-      };
-    } else {
-      appState.sections[sIdx].rows.splice(rIdx, 1);
-    }
+    const rows = appState.sections[sIdx].rows;
+    if (rows.length <= 1) rows[0] = blankRow();
+    else rows.splice(rIdx, 1);
+    pendingFocus = { id: `row-target-${sIdx}-${Math.min(rIdx, rows.length - 1)}`, select: "all", scroll: true };
     renderLeftEditor();
     renderA4Preview();
     schedulePersist();
@@ -1030,10 +1235,22 @@
     const rows = appState.sections[sIdx].rows;
     const newIdx = rIdx + dir;
     if (newIdx < 0 || newIdx >= rows.length) return;
-    const temp = rows[rIdx];
-    rows[rIdx] = rows[newIdx];
-    rows[newIdx] = temp;
+    const kind = focusKindInRow(sIdx, rIdx);
+    const active = document.activeElement;
+    [rows[rIdx], rows[newIdx]] = [rows[newIdx], rows[rIdx]];
+    if (kind) {
+      pendingFocus = { id: `row-${kind}-${sIdx}-${newIdx}`, scroll: true };
+      if (typeof active.selectionStart === "number") {
+        pendingFocus.start = active.selectionStart;
+        pendingFocus.end = active.selectionEnd;
+      }
+    }
     renderLeftEditor();
+    // Knopf am Rand ist jetzt deaktiviert -> Fokus auf das Feld der Zeile legen
+    if (kind && document.activeElement === document.body) {
+      const fallback = document.getElementById(`row-target-${sIdx}-${newIdx}`);
+      if (fallback) fallback.focus({ preventScroll: true });
+    }
     renderA4Preview();
     schedulePersist();
   }
@@ -1057,7 +1274,7 @@
     renderLeftEditor();
     renderA4Preview();
     schedulePersist();
-    offerUndo("Standard-Daten geladen.");
+    offerUndo("Vorlage geladen.");
   }
 
   function loadBlankoPreset() {
@@ -1069,19 +1286,14 @@
     appState.sigLeft = "";
     appState.sigRight = "";
     appState.sections.forEach((sec) => {
-      sec.rows = [
-        { target: "", tasks: "", warning: "", done: false },
-        { target: "", tasks: "", warning: "", done: false },
-        { target: "", tasks: "", warning: "", done: false },
-        { target: "", tasks: "", warning: "", done: false },
-      ];
+      sec.rows = [blankRow(), blankRow(), blankRow(), blankRow()];
     });
     setSlidersValues(5, 32, 8.5, 12.5, 10);
     syncMetaInputsFromState();
     renderLeftEditor();
     renderA4Preview();
     schedulePersist();
-    offerUndo("Blanko-Liste erstellt.");
+    offerUndo("Leere Liste erstellt.");
   }
 
   function toggleAllCheckboxes() {
@@ -1101,7 +1313,7 @@
     const allDone = appState.sections.every((s) => s.rows.every((r) => r.done));
     const lbl = document.getElementById("toggle-all-label");
     if (lbl) {
-      lbl.textContent = allDone ? "Alle offen" : "Alle erledigt";
+      lbl.textContent = allDone ? "Alle wieder offen" : "Alle abhaken";
     }
   }
 
@@ -1125,6 +1337,7 @@
     }
 
     const wrapper = document.getElementById("out-sections-wrapper");
+    const previewFocus = captureFocus(wrapper);
     wrapper.innerHTML = "";
 
     appState.sections.forEach((sec, sIdx) => {
@@ -1135,11 +1348,12 @@
       sec.rows.forEach((row, rIdx) => {
         const lines = (row.tasks || "")
           .split("\n")
-          .map((l) => l.replace(/^[•\-*]\s*/, "").trim())
+          // Aufzählungszeichen entfernen – aber "**fett**" am Zeilenanfang nicht anfassen
+          .map((l) => l.trim().replace(/^(?:•\s*|[-*]\s+)/, "").trim())
           .filter(Boolean);
 
         let col2Content = "&nbsp;";
-        if (lines.length > 1 || (sIdx < 2 && lines.length === 1)) {
+        if (lines.length > 1) {
           col2Content = `<ul class="pdf-task-list">${lines
             .map((l) => `<li>${formatRichText(l)}</li>`)
             .join("")}</ul>`;
@@ -1160,7 +1374,7 @@
               <td class="pdf-col-1">${col1Content}</td>
               <td class="pdf-col-2">${col2Content}</td>
               <td class="pdf-col-3 col-center">
-                <button type="button" onclick="toggleRowDone(${sIdx}, ${rIdx})" class="pdf-checkbox-btn ${row.done ? "checked" : ""}" title="Klicken zum Umschalten" aria-pressed="${row.done ? "true" : "false"}" aria-label="${row.done ? "Erledigt, zum Öffnen klicken" : "Offen, zum Erledigen klicken"}">${checkSymbol}</button>
+                <button type="button" id="out-check-${sIdx}-${rIdx}" onclick="toggleRowDone(${sIdx}, ${rIdx})" class="pdf-checkbox-btn ${row.done ? "checked" : ""}" title="Klicken zum Umschalten" aria-pressed="${row.done ? "true" : "false"}" aria-label="${row.done ? "Erledigt, zum Öffnen klicken" : "Offen, zum Erledigen klicken"}">${checkSymbol}</button>
               </td>
             </tr>
           `;
@@ -1195,6 +1409,7 @@
 
     renderLogoPreview();
     applyTheme();
+    restoreFocus(previewFocus);
 
     checkPageFit();
   }
@@ -1253,12 +1468,12 @@
     const isOverflowing = inner.scrollHeight > inner.clientHeight + 2;
     if (isOverflowing) {
       sheet.classList.add("is-overflowing");
-      statusEl.className = "flex items-center gap-2 text-red-400 font-medium";
-      statusEl.innerHTML = `<i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i><span>Zu viel Inhalt – „Auto-Fit“ drücken</span>`;
+      statusEl.className = "fit-status is-bad";
+      statusEl.innerHTML = `<i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i><span>Zu viel für eine Seite</span>`;
     } else {
       sheet.classList.remove("is-overflowing");
-      statusEl.className = "flex items-center gap-2 text-emerald-400 font-medium";
-      statusEl.innerHTML = `<i class="fa-solid fa-circle-check" aria-hidden="true"></i><span>Passt auf 1 DIN-A4-Seite</span>`;
+      statusEl.className = "fit-status is-ok";
+      statusEl.innerHTML = `<i class="fa-solid fa-circle-check" aria-hidden="true"></i><span>Passt auf eine Seite</span>`;
     }
   }
 
@@ -1284,6 +1499,11 @@
       apply();
       guard++;
     }
+    if (inner.scrollHeight > inner.clientHeight + 2) {
+      showToast("Zu viel Inhalt für eine Seite – bitte Zeilen kürzen oder einen Abschnitt entfernen.", "error");
+      return false;
+    }
+    return true;
   }
 
   // Zoomstufe, bei der die A4-Seite in den sichtbaren Vorschaubereich passt
@@ -1373,6 +1593,7 @@
     setCustomColor,
     undoLastAction,
     persistState,
+    normalizeDateText,
     // for tests / screenshots
     getAppState: () => appState,
     setAppStateForTest: (s) => {

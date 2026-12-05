@@ -1,15 +1,15 @@
 /* Offline-Cache für GitHub Pages (relativer Scope).
  * Strategie: Netzwerk zuerst, Cache nur als Fallback ohne Verbindung.
  * So passen HTML, CSS und JS nach einem Update immer zusammen. */
-const CACHE = "wartungsliste-v3";
+const CACHE = "wartungsliste-v4";
 const ASSETS = [
   "./",
   "./index.html",
   "./manifest.webmanifest",
-  "./assets/css/tailwind.css?v=3",
-  "./assets/css/app.css?v=3",
+  "./assets/css/tailwind.css?v=4",
+  "./assets/css/app.css?v=4",
   "./assets/css/fontawesome.min.css",
-  "./assets/js/app.js?v=3",
+  "./assets/js/app.js?v=4",
   "./assets/icons/favicon.svg",
   "./assets/icons/favicon-32.png",
   "./assets/icons/icon-192.png",
