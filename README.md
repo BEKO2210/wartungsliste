@@ -15,13 +15,28 @@ Statische Web-App: Editor und DIN-A4-Druckvorschau für Reinigungs- und Wartungs
 - Zustand im Browser speichern (`localStorage`, versioniert)
 - JSON-Export und -Import (inkl. Logo)
 
+## Tastatur (PC)
+
+| Taste | Wirkung |
+|---|---|
+| `Tab` | Station → Arbeiten → nächste Station (Knöpfe werden übersprungen) |
+| `Enter` in einem einzeiligen Feld | nächstes Feld (`Umschalt+Enter` zurück) |
+| `Enter` im Feld „Arbeiten“ | neue Aufgabe (neue Zeile) |
+| `Enter` auf einer leeren Zeile oder `Strg+Enter` | weiter zur nächsten Station; am Abschnittsende entsteht eine neue Zeile |
+| `Strg+B` | Markierung **fett** |
+| `Alt+↑` / `Alt+↓` | Zeile verschieben |
+| `Alt+W` / `Alt+Entf` | Warnhinweis an/aus / Zeile löschen |
+
+Das Datum wird beim Verlassen des Feldes vereinheitlicht: `5.12.26`, `05/12/2026`, `051226`, `5.12.` → `05.12.2026`.
+Freitext wie `KW 49` bleibt stehen.
+
 ## Nutzung
 
 1. `index.html` im Browser öffnen (oder nach Deployment die GitHub-Pages-URL).
 2. Links Daten bearbeiten, rechts die Druckvorschau prüfen.
 3. „Drucken / Als PDF speichern“ nutzen.
-4. Unter Tab **Kopf- & Fußzeile** Logo hochladen sowie Daten als Datei sichern/laden.
-   Farben unter **Optik & Druck**.
+4. Unter Tab **Kopf & Logo** Logo hochladen sowie Daten als Datei sichern/laden.
+   Farben und Größen unter **Aussehen**.
 5. Zustand wird automatisch lokal gespeichert.
 
 Alle Asset-Pfade sind relativ – die Seite funktioniert auch in einem GitHub-Pages-Unterpfad.
@@ -60,7 +75,8 @@ npm test
 ```
 
 Prüft per Playwright: keine Console-Errors, `localStorage`-Persistenz, JSON-Export/Import-Roundtrip,
-Logo-Upload und -Validierung, Abschnitte inkl. Rückgängig, Farbschema-Persistenz.
+Logo-Upload und -Validierung, Abschnitte inkl. Rückgängig, Farbschema-Persistenz, Tastaturbedienung
+(Tab, Enter, Fokus nach Aktionen, Strg+B), Datumsformat, toleranter Import und die Seitenprüfung bei 412 px.
 
 Falls die Playwright-Version nicht zum installierten Browser passt, Chromium-Pfad setzen:
 
